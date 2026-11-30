@@ -677,17 +677,20 @@ async def start_im_send_observer(page, account_name, target_name):
             body_text = _decode_body(body)
             data = _parse_json_body(body_text)
             framed_body = False
+            proto_ok = False
             if not isinstance(data, dict):
                 embedded = _extract_embedded_json(body_text)
                 if isinstance(embedded, dict):
                     data = embedded
                     framed_body = True
+                elif item.get("is_send_post") and _protobuf_send_ok(body_text):
+                    proto_ok = True
             http_ok = isinstance(status, (int, float)) and 200 <= status < 300
             json_ok = _json_body_success(data)
             receipt_ok = bool(
                 http_ok
                 and (
-                    json_ok is True
+                    (json_ok is True or proto_ok)
                     if item.get("is_send_post")
                     else json_ok is not False
                 )
@@ -695,6 +698,8 @@ async def start_im_send_observer(page, account_name, target_name):
             receipt = {"call": kind, "httpStatus": status, "ok": receipt_ok, "jsonParsed": isinstance(data, dict), "logid": _trim(logid, 120), "url": _safe_url(url)}
             if framed_body:
                 receipt["framedBody"] = True
+            if proto_ok:
+                receipt["protoOk"] = True
             receipt.update(_receipt_body_meta(data, body_text))
             # A KICK body can look like a successful JSON response, so it must
             # override `ok` instead of only decorating the receipt.
@@ -704,6 +709,10 @@ async def start_im_send_observer(page, account_name, target_name):
                 receipt["ok"] = False
             if json_ok is not None:
                 receipt["jsonOk"] = bool(json_ok)
+            elif proto_ok:
+                # streak_state.receipt_is_strong() keys on jsonOk; a protobuf
+                # "OK" status is the same server acceptance signal.
+                receipt["jsonOk"] = True
             if not receipt["ok"]:
                 receipt["reason"] = _extract_error_text(data, body_text)
             if item.get("is_send_post"):
@@ -1102,6 +1111,19 @@ def _extract_embedded_json(text):
                         return parsed
                     break
     return None
+
+
+def _protobuf_send_ok(body_text):
+    """True when a protobuf-framed send response carries the "OK" status.
+
+    The 2026-11 send body embedded a JSON status object; the 2026-11-30
+    rollback answers with plain protobuf whose field 4 is the
+    length-delimited status string "OK" (bytes 22 02 4F 4B). Without this
+    every accepted send looked rejected and was stored as unverified.
+    """
+    if not body_text:
+        return False
+    return '"\x02OK' in body_text
 
 
 def _should_persist_recovered_browser_evidence(sent_ok, error):
@@ -1597,36 +1619,80 @@ async def _extract_friend_record(element):
     }
 
 
+_SCROLL_CONTAINER_STATE_JS = r"""
+(selectors) => {
+    // Pick the container that can actually scroll and holds conversation
+    // rows. The 2026-11 page and the legacy page use different containers,
+    // and a selector with no match would otherwise burn the locator default
+    // timeout on every probe.
+    let best = null;
+    let bestGap = 8;
+    for (const selector of selectors) {
+        let elements = [];
+        try {
+            elements = Array.from(document.querySelectorAll(selector));
+        } catch (error) {
+            continue;
+        }
+        elements.forEach((element, index) => {
+            const rect = element.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return;
+            if (!element.querySelector('[data-e2e="conversation-item"], li.semi-list-item')) return;
+            const gap = element.scrollHeight - element.clientHeight;
+            if (gap > bestGap) {
+                bestGap = gap;
+                best = {selector, index, gap};
+            }
+        });
+    }
+    if (!best) return null;
+    const element = document.querySelectorAll(best.selector)[best.index];
+    return {
+        selector: best.selector,
+        index: best.index,
+        gap: best.gap,
+        atEnd: element.scrollTop + element.clientHeight >= element.scrollHeight - 8,
+    };
+}
+"""
+
+
+async def _scroll_container_state(page, selectors):
+    try:
+        return await asyncio.wait_for(
+            page.evaluate(_SCROLL_CONTAINER_STATE_JS, list(selectors)),
+            timeout=5,
+        )
+    except Exception:
+        return None
+
+
 async def _first_scrollable_friends_element(page, selectors):
-    for selector in selectors:
-        try:
-            handle = await page.locator(selector).first.element_handle()
-        except Exception:
-            handle = None
-        if handle:
-            return selector, handle
-    return "", None
+    state = await _scroll_container_state(page, selectors)
+    if not state:
+        return "", None
+    try:
+        handle = await asyncio.wait_for(
+            page.locator(state["selector"]).nth(int(state["index"])).element_handle(),
+            timeout=5,
+        )
+    except Exception:
+        handle = None
+    return (state["selector"], handle) if handle is not None else ("", None)
 
 
 async def _friend_list_scrolled_to_end(page, selectors):
-    """True when the list container cannot scroll any further.
+    """True when the list cannot scroll any further (or does not scroll).
 
     The 2026-11 chat list dropped the "no more" tip, so without this the scan
     never detects the end of the list and keeps rescanning until it times out.
+    A list that fits the viewport has no scrollable container; that also means
+    everything was on screen already.
     """
-    _, element = await _first_scrollable_friends_element(page, selectors)
-    if element is None:
-        return False
-    try:
-        return bool(
-            await page.evaluate(
-                "(element) => element.scrollHeight > element.clientHeight + 8"
-                " && element.scrollTop + element.clientHeight >= element.scrollHeight - 8",
-                element,
-            )
-        )
-    except Exception:
-        return False
+    state = await _scroll_container_state(page, selectors)
+    if state is None:
+        return True
+    return bool(state.get("atEnd"))
 
 
 async def scroll_and_select_user(page, user, account_name, targets, friend_scan_config=None, index_targets=None):
@@ -1756,10 +1822,10 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
                 missing_index_target_names(),
                 len(found_usernames),
             )
-            raise FriendListIncompleteError(
-                f"friend_list_incomplete for {account_name}: scan timed out after {max_scan_seconds}s; "
-                f"missingTargets={missing_target_names()}; scannedFriends={len(found_usernames)}"
-            )
+            # Targets that never showed up in the list are skipped with a
+            # warning; aborting here would cool the whole account down and
+            # drop every later scheduled run because one friend left the list.
+            return
 
         await _dismiss_non_login_dialogs(page, account_name, "friend_list_scan")
         selector, target_locator = await _first_non_empty_locator(page, (active_target_selector,) + tuple(target_selectors))
@@ -1918,10 +1984,9 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
                     missing_index_target_names(),
                     len(found_usernames),
                 )
-                raise FriendListIncompleteError(
-                    f"friend_list_incomplete for {account_name}: no new friends for {idle_scan_seconds}s; "
-                    f"missingTargets={missing_target_names()}; scannedFriends={len(found_usernames)}"
-                )
+                # Same policy as the timeout above: skip what was not found
+                # instead of failing the account and skipping later runs.
+                return
 
             if await _selector_visible(page, loading_selectors):
                 logger.debug("Account %s is waiting for more friends to load", account_name)
@@ -1929,9 +1994,14 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
 
             scrollable_selector, scrollable_element = await _first_scrollable_friends_element(page, scrollable_friends_selectors)
             if not scrollable_element:
-                raise FriendListUnavailableError(
-                    f"friend_list_unavailable for {account_name}: could not find the friend list scroll container"
+                persist_index(False)
+                logger.warning(
+                    "Account %s could not find a scrollable friend list container; stopping the scan. Missing delivery targets: %s; scannedFriends=%s",
+                    account_name,
+                    missing_target_names(),
+                    len(found_usernames),
                 )
+                return
 
             logger.debug("Account %s scrolls friend list via selector %s", account_name, scrollable_selector)
             await page.evaluate(f"(element) => element.scrollTop += {scroll_step_px}", scrollable_element)
