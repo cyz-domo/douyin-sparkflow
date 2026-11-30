@@ -1276,6 +1276,32 @@ def _normalized_target_order(targets):
     return ordered
 
 
+def _target_identity_map(identities):
+    by_target = {}
+    for target_name, identity in (identities or {}).items():
+        normalized_name = _normalize_target_name(target_name)
+        if not normalized_name or not isinstance(identity, dict):
+            continue
+        sec_uid = str(identity.get("secUid") or "").strip()
+        conversation_id = str(identity.get("conversationId") or "").strip()
+        if not sec_uid and not conversation_id:
+            continue
+        by_target[normalized_name] = {
+            "secUid": sec_uid,
+            "conversationId": conversation_id,
+        }
+    return by_target
+
+
+def _secuid_target_lookup(identity_map):
+    lookup = {}
+    for normalized_name, identity in (identity_map or {}).items():
+        sec_uid = identity.get("secUid")
+        if sec_uid and sec_uid not in lookup:
+            lookup[sec_uid] = normalized_name
+    return lookup
+
+
 async def _locator_count_with_timeout(locator, account_name, stage, label, timeout_seconds=3):
     try:
         return await asyncio.wait_for(locator.count(), timeout=timeout_seconds)
@@ -1619,6 +1645,79 @@ async def _extract_friend_record(element):
     }
 
 
+_CONVERSATION_IDENTITIES_JS = r"""
+() => {
+    // The virtualized conversation row keeps the IM conversation object in
+    // its React fiber props. secUid identifies the peer even after the
+    // nickname changes and is not exposed as a DOM attribute, so read it
+    // from the fiber and fall back to no identity if the page restructures.
+    const rows = Array.from(document.querySelectorAll(
+        '#sub-app li.semi-list-item, #sub-app [data-e2e="conversation-item"]'
+    ));
+    const out = {};
+    for (const row of rows) {
+        const nameEl = row.querySelector(
+            '[class*="item-header-name"], .conversationConversationItemtitle'
+        );
+        const name = nameEl
+            ? (nameEl.innerText || '').split(String.fromCharCode(10))[0].trim()
+            : '';
+        if (!name) continue;
+        const key = Object.keys(row).find((item) => item.startsWith('__reactFiber$'));
+        if (!key) continue;
+        let fiber = row[key];
+        let item = null;
+        for (let hop = 0; fiber && hop < 8; hop += 1) {
+            const props = fiber.memoizedProps;
+            if (props && props.item && typeof props.item === 'object') {
+                item = props.item;
+                break;
+            }
+            fiber = fiber.return;
+        }
+        if (!item || item.isGroupChat) continue;
+        const secUid = typeof item.secUid === 'string' ? item.secUid : '';
+        const conversationId = item.id ? String(item.id) : '';
+        if (!secUid && !conversationId) continue;
+        out[name] = { secUid, conversationId };
+    }
+    return out;
+}
+"""
+
+
+async def _collect_conversation_identities(page):
+    try:
+        raw = await asyncio.wait_for(page.evaluate(_CONVERSATION_IDENTITIES_JS), timeout=5)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    identities = {}
+    for name, identity in raw.items():
+        normalized_name = _normalize_target_name(name)
+        if not normalized_name or not isinstance(identity, dict):
+            continue
+        sec_uid = str(identity.get("secUid") or "").strip()
+        conversation_id = str(identity.get("conversationId") or "").strip()
+        if not sec_uid and not conversation_id:
+            continue
+        identities[normalized_name] = {
+            "secUid": sec_uid,
+            "conversationId": conversation_id,
+        }
+    return identities
+
+
+def _attach_friend_identity(record, identity):
+    sec_uid = str((identity or {}).get("secUid") or "").strip()
+    conversation_id = str((identity or {}).get("conversationId") or "").strip()
+    if sec_uid:
+        record["secUid"] = sec_uid
+    if conversation_id:
+        record["conversationId"] = conversation_id
+
+
 _SCROLL_CONTAINER_STATE_JS = r"""
 (selectors) => {
     // Pick the container that can actually scroll and holds conversation
@@ -1763,6 +1862,9 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
     normalized_targets = _build_normalized_target_map(targets)
     target_order = _normalized_target_order(targets)
     normalized_index_targets = _build_normalized_target_map(index_targets or targets)
+    target_identity_map = _target_identity_map(user.get("target_identities"))
+    secuid_target_lookup = _secuid_target_lookup(target_identity_map)
+    learned_identities = {}
     found_usernames = set()
     remaining_targets = set(normalized_targets)
     missing_delivery_targets = set()
@@ -1797,6 +1899,7 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
             datetime.now(timezone.utc).isoformat(timespec="seconds"),
             scan_complete=scan_complete,
             missing_targets=missing_index_target_names(),
+            target_identities=dict(learned_identities),
         )
 
     _, initial_scroll_element = await _first_scrollable_friends_element(
@@ -1841,6 +1944,7 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
             )
             continue
         target_elements = await target_locator.all()
+        row_identities = await _collect_conversation_identities(page)
         clicked_delivery_target = False
         next_target_key = next(
             (item for item in target_order if item in remaining_targets),
@@ -1856,6 +1960,9 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
             normalized_target_name = friend_record["normalizedName"]
             if not normalized_target_name:
                 continue
+            row_identity = row_identities.get(normalized_target_name)
+            if row_identity:
+                _attach_friend_identity(friend_record, row_identity)
 
             if normalized_target_name not in found_usernames:
                 found_usernames.add(normalized_target_name)
@@ -1864,18 +1971,54 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
                 last_new_friend_at = asyncio.get_running_loop().time()
                 logger.debug("Account %s found friend entry %s", account_name, target_name)
 
-            matched_target_name = normalized_targets.get(normalized_target_name)
-            if matched_target_name and normalized_target_name in remaining_targets:
-                if normalized_target_name != next_target_key:
+            matched_target_key = (
+                normalized_target_name if normalized_target_name in normalized_targets else None
+            )
+            matched_via_identity = False
+            if matched_target_key is None and row_identity and row_identity.get("secUid"):
+                identity_key = secuid_target_lookup.get(row_identity["secUid"])
+                if identity_key and identity_key in remaining_targets:
+                    matched_target_key = identity_key
+                    matched_via_identity = True
+                    # The old display name is gone from the list; resolving it
+                    # through secUid should not keep the scan hunting for it.
+                    remaining_index_targets.discard(matched_target_key)
+            if matched_target_key and matched_target_key in remaining_targets:
+                if matched_target_key != next_target_key:
                     continue
+                matched_target_name = normalized_targets.get(matched_target_key, target_name)
                 await element.click()
                 logger.info("Account %s selected target friend %s", account_name, target_name)
-                if matched_target_name != target_name:
+                if matched_via_identity:
+                    logger.info(
+                        "Account %s matched target %s by secUid; visible friend %r changed name",
+                        account_name,
+                        matched_target_name,
+                        target_name,
+                    )
+                elif matched_target_name != target_name:
                     logger.info(
                         "Account %s normalized target %r matched visible friend %r",
                         account_name,
                         matched_target_name,
                         target_name,
+                    )
+                if row_identity and row_identity.get("secUid"):
+                    learned = {
+                        "secUid": row_identity.get("secUid") or "",
+                        "conversationId": row_identity.get("conversationId") or "",
+                        "capturedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    }
+                    learned_identities[matched_target_name] = learned
+                    stored = user.setdefault("target_identities", {}).setdefault(
+                        matched_target_name, {}
+                    )
+                    stored.update(learned)
+                    logger.debug(
+                        "Account %s captured target identity for %s secUid=%s",
+                        account_name,
+                        matched_target_name,
+                        learned["secUid"],
                     )
                 scan_paused_at = asyncio.get_running_loop().time()
                 yield matched_target_name
@@ -1891,7 +2034,7 @@ async def scroll_and_select_user(page, user, account_name, targets, friend_scan_
                         matched_target_name,
                     )
 
-                remaining_targets.discard(normalized_target_name)
+                remaining_targets.discard(matched_target_key)
                 clicked_delivery_target = True
                 if not remaining_targets and not remaining_index_targets:
                     logger.info("Account %s found all delivery and indexed target friends", account_name)
@@ -2715,7 +2858,15 @@ def _clear_account_send_failure(user):
     user.pop("account_failure", None)
 
 
-def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, missing_targets=None):
+def _persist_friend_index(
+    user,
+    friend_records,
+    scanned_at,
+    *,
+    scan_complete,
+    missing_targets=None,
+    target_identities=None,
+):
     def mutate(accounts):
         matched = _find_matching_account(accounts, user)
         if matched is None:
@@ -2733,6 +2884,12 @@ def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, mi
                     "lastSeenAt": scanned_at,
                 }
             )
+            sec_uid = str(record.get("secUid") or "").strip()
+            if sec_uid:
+                entry["secUid"] = sec_uid
+            conversation_id = str(record.get("conversationId") or "").strip()
+            if conversation_id:
+                entry["conversationId"] = conversation_id
             existing_index[normalized_name] = entry
 
         meta = {
@@ -2743,9 +2900,28 @@ def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, mi
         }
         matched["friend_index"] = existing_index
         matched["friend_index_meta"] = meta
+        merged_identities = None
+        if target_identities:
+            merged_identities = dict(matched.get("target_identities") or {})
+            for target_name, identity in target_identities.items():
+                if not isinstance(identity, dict):
+                    continue
+                entry = dict(merged_identities.get(target_name) or {})
+                for key in ("secUid", "conversationId", "capturedAt"):
+                    value = str(identity.get(key) or "").strip()
+                    if value:
+                        entry[key] = value
+                merged_identities[target_name] = entry
+            if merged_identities:
+                matched["target_identities"] = dict(merged_identities)
         if scan_complete and friend_records:
             matched.pop("account_failure", None)
-        return (dict(existing_index), dict(meta), dict(matched)), True
+        return (
+            dict(existing_index),
+            dict(meta),
+            dict(matched),
+            dict(merged_identities) if merged_identities is not None else None,
+        ), True
 
     saved = update_user_data(mutate, force_reload=True)
     if saved is None:
@@ -2755,10 +2931,12 @@ def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, mi
         )
         return
 
-    existing_index, meta, matched_account = saved
+    existing_index, meta, matched_account, persisted_identities = saved
 
     user["friend_index"] = dict(existing_index)
     user["friend_index_meta"] = dict(meta)
+    if persisted_identities is not None:
+        user["target_identities"] = dict(persisted_identities)
     if scan_complete and friend_records:
         user.pop("account_failure", None)
 

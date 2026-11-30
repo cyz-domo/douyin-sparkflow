@@ -962,6 +962,156 @@ class RuntimeHardeningTests(unittest.TestCase):
 
         self.assertEqual("beta", result)
 
+    def test_renamed_friend_is_selected_by_secuid(self):
+        clicked = []
+
+        class Element:
+            def __init__(self, name):
+                self.name = name
+
+            async def click(self):
+                clicked.append(self.name)
+
+        class Locator:
+            async def all(self):
+                return [Element("新昵称")]
+
+        async def extract_record(element):
+            return {
+                "visibleName": element.name,
+                "normalizedName": element.name,
+                "stableKeys": [],
+            }
+
+        async def evaluate(script, arg=None):
+            del script, arg
+            return {"新昵称": {"secUid": "MS4wSEC1", "conversationId": "0:1:9:9"}}
+
+        user = {
+            "username": "demo",
+            "unique_id": "1001",
+            "target_identities": {
+                "旧昵称": {"secUid": "MS4wSEC1", "conversationId": "0:1:9:9"},
+            },
+        }
+
+        async def run():
+            generator = tasks.scroll_and_select_user(
+                Mock(evaluate=evaluate),
+                user,
+                "demo",
+                ["旧昵称"],
+                {"maxScanSeconds": 60, "idleScanSeconds": 10, "scrollStepPx": 100, "scrollDelaySeconds": 0},
+            )
+            try:
+                return await anext(generator)
+            finally:
+                await generator.aclose()
+
+        with (
+            patch.object(tasks, "_open_friends_tab", new=AsyncMock()),
+            patch.object(
+                tasks,
+                "_wait_for_friend_list_ready",
+                new=AsyncMock(return_value=("selector", Locator())),
+            ),
+            patch.object(tasks, "_dismiss_non_login_dialogs", new=AsyncMock(return_value=0)),
+            patch.object(
+                tasks,
+                "_first_non_empty_locator",
+                new=AsyncMock(return_value=("selector", Locator())),
+            ),
+            patch.object(tasks, "_extract_friend_record", side_effect=extract_record),
+            patch.object(tasks, "_selector_visible", new=AsyncMock(return_value=False)),
+            patch.object(
+                tasks,
+                "_first_scrollable_friends_element",
+                new=AsyncMock(return_value=("scroll", object())),
+            ),
+            patch.object(tasks, "_persist_friend_index"),
+            patch.object(tasks.asyncio, "sleep", new=AsyncMock()),
+        ):
+            result = asyncio.run(run())
+
+        self.assertEqual("旧昵称", result)
+        self.assertEqual(["新昵称"], clicked)
+        self.assertEqual("MS4wSEC1", user["target_identities"]["旧昵称"]["secUid"])
+
+    def test_scan_captures_secuid_identity_for_named_target(self):
+        class Element:
+            def __init__(self, name):
+                self.name = name
+
+            async def click(self):
+                return None
+
+        class Locator:
+            async def all(self):
+                return [Element("小小")]
+
+        async def extract_record(element):
+            return {
+                "visibleName": element.name,
+                "normalizedName": element.name,
+                "stableKeys": [],
+            }
+
+        async def evaluate(script, arg=None):
+            del script, arg
+            return {"小小": {"secUid": "MS4wSEC2", "conversationId": "0:1:8:8"}}
+
+        user = {"username": "demo", "unique_id": "1001"}
+        persist = Mock()
+
+        async def run():
+            generator = tasks.scroll_and_select_user(
+                Mock(evaluate=evaluate),
+                user,
+                "demo",
+                ["小小"],
+                {"maxScanSeconds": 60, "idleScanSeconds": 10, "scrollStepPx": 100, "scrollDelaySeconds": 0},
+            )
+            first = await anext(generator)
+            try:
+                await anext(generator)
+            except StopAsyncIteration:
+                pass
+            return first
+
+        with (
+            patch.object(tasks, "_open_friends_tab", new=AsyncMock()),
+            patch.object(
+                tasks,
+                "_wait_for_friend_list_ready",
+                new=AsyncMock(return_value=("selector", Locator())),
+            ),
+            patch.object(tasks, "_dismiss_non_login_dialogs", new=AsyncMock(return_value=0)),
+            patch.object(
+                tasks,
+                "_first_non_empty_locator",
+                new=AsyncMock(return_value=("selector", Locator())),
+            ),
+            patch.object(tasks, "_extract_friend_record", side_effect=extract_record),
+            patch.object(
+                tasks,
+                "_first_scrollable_friends_element",
+                new=AsyncMock(return_value=("scroll", object())),
+            ),
+            patch.object(tasks, "_persist_friend_index", new=persist),
+            patch.object(tasks.asyncio, "sleep", new=AsyncMock()),
+        ):
+            result = asyncio.run(run())
+
+        self.assertEqual("小小", result)
+        persisted_index = persist.call_args.args[1]
+        self.assertEqual("MS4wSEC2", persisted_index["小小"]["secUid"])
+        self.assertEqual("0:1:8:8", persisted_index["小小"]["conversationId"])
+        self.assertEqual(
+            "MS4wSEC2",
+            persist.call_args.kwargs["target_identities"]["小小"]["secUid"],
+        )
+        self.assertEqual("MS4wSEC2", user["target_identities"]["小小"]["secUid"])
+
 
     def test_friend_refresh_cleanup_continues_after_page_close_error(self):
         closed = []
