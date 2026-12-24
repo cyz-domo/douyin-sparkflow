@@ -192,48 +192,51 @@ async def _active_conversation_filter(page):
 
 async def _click_friends_tab(page):
     await page.wait_for_selector("#sub-app", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
-    if await _active_conversation_filter(page) in FRIEND_FILTER_LABELS:
-        return
-    try:
-        clicked = await page.evaluate(
-            """(labels) => {
-                const items = Array.from(document.querySelectorAll(
-                    '#sub-app [class*="conversationFilterTagBartagItemLabel"]'
-                ));
-                for (const wanted of labels) {
-                    const hit = items.find((item) => (item.innerText || '').trim() === wanted);
-                    if (hit) {
-                        hit.click();
-                        return wanted;
+    deadline = asyncio.get_running_loop().time() + min(30.0, float(FRIEND_LIST_READY_TIMEOUT_SECONDS))
+    last_exc = None
+    while True:
+        if await _active_conversation_filter(page) in FRIEND_FILTER_LABELS:
+            return
+        try:
+            clicked = await page.evaluate(
+                """(labels) => {
+                    const items = Array.from(document.querySelectorAll(
+                        '#sub-app [class*="conversationFilterTagBartagItemLabel"]'
+                    ));
+                    for (const wanted of labels) {
+                        const hit = items.find((item) => (item.innerText || '').trim() === wanted);
+                        if (hit) {
+                            hit.click();
+                            return wanted;
+                        }
                     }
-                }
-                return "";
-            }""",
-            list(FRIEND_FILTER_LABELS),
-        )
-    except Exception:
-        clicked = ""
-    if clicked:
-        logger.debug("Clicked conversation filter %s", clicked)
+                    return "";
+                }""",
+                list(FRIEND_FILTER_LABELS),
+            )
+        except Exception:
+            clicked = ""
+        if clicked:
+            logger.debug("Clicked conversation filter %s", clicked)
+            await asyncio.sleep(1)
+            return
+
+        for finder in (
+            lambda: page.get_by_role("tab", name="朋友私信", exact=True),
+            lambda: page.locator(FRIENDS_TAB_SELECTOR),
+            lambda: page.get_by_text("朋友私信", exact=True),
+        ):
+            try:
+                loc = finder()
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    await loc.first.click(timeout=5000)
+                    return
+            except Exception as exc:
+                last_exc = exc
+
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RuntimeError("未找到朋友私信标签") from last_exc
         await asyncio.sleep(1)
-        return
-    try:
-        await page.get_by_role("tab", name="朋友私信", exact=True).click(timeout=5000)
-        return
-    except Exception:
-        pass
-
-    try:
-        await page.locator(FRIENDS_TAB_SELECTOR).click(timeout=10000)
-        return
-    except Exception:
-        pass
-
-    try:
-        await page.get_by_text("朋友私信", exact=True).click(timeout=10000)
-        return
-    except Exception as exc:
-        raise RuntimeError("未找到朋友私信标签") from exc
 
 
 async def _friend_list_dom_summary(page):
