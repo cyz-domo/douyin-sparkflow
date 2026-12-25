@@ -1435,18 +1435,6 @@ async def _click_conversation_filter(page, account_name):
 async def _open_friends_tab(page, account_name, fallback_selector, target_selectors):
     await _dismiss_non_login_dialogs(page, account_name, "before_open_friends_tab")
 
-    _, existing_locator = await _first_non_empty_locator(page, target_selectors)
-    active_filter = await _active_conversation_filter(page)
-    if existing_locator and (active_filter is None or active_filter in FRIEND_FILTER_LABELS):
-        logger.info("Account %s friend list is already visible before tab click", account_name)
-        return "already_visible"
-
-    # On the 2026-11 chat list the default tab is 全部, which also lists group
-    # chats; the mutual-follow filter is what the old markup showed by default.
-    if await _click_conversation_filter(page, account_name):
-        await asyncio.sleep(2)
-        return "clicked_conversation_filter"
-
     sub_app = page.locator('xpath=//*[@id="sub-app"]')
     text_selector = (
         'xpath=//*[@id="sub-app"]//*[self::div or self::button or self::span or @role="tab"]'
@@ -1471,11 +1459,30 @@ async def _open_friends_tab(page, account_name, fallback_selector, target_select
         ("page friend tab text", page.locator(page_text_selector)),
         ("fallback friends tab xpath", page.locator(fallback_selector)),
     ]
-    if await _click_first_visible_locator(candidates, account_name, "open_friends_tab"):
-        await asyncio.sleep(2)
-        return "clicked"
 
-    await page.wait_for_selector(fallback_selector, timeout=30000)
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while True:
+        _, existing_locator = await _first_non_empty_locator(page, target_selectors)
+        active_filter = await _active_conversation_filter(page)
+        if existing_locator and (active_filter is None or active_filter in FRIEND_FILTER_LABELS):
+            logger.info("Account %s friend list is already visible before tab click", account_name)
+            return "already_visible"
+
+        # On the 2026-11 chat list the default tab is 全部, which also lists group
+        # chats; the mutual-follow filter is what the old markup showed by default.
+        if await _click_conversation_filter(page, account_name):
+            await asyncio.sleep(2)
+            return "clicked_conversation_filter"
+
+        if await _click_first_visible_locator(candidates, account_name, "open_friends_tab"):
+            await asyncio.sleep(2)
+            return "clicked"
+
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await asyncio.sleep(1)
+
+    await page.wait_for_selector(fallback_selector, timeout=5000)
     await page.locator(fallback_selector).click(timeout=5000)
     logger.info("Account %s clicked fallback friends tab after explicit wait", account_name)
     await asyncio.sleep(1)
